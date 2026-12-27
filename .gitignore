@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+_build_segment.md
+.DS_Store
