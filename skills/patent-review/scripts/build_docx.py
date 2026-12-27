@@ -5,16 +5,35 @@
 用法:
     "$TENCENT_DOCX_PYTHON" build_docx.py <md文件> '<{"1":"/abs/fig1.png",...}>' <输出docx路径>
 """
+import io
 import json
+import os
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 from tencent_docx import Document
-from tencent_docx.shared import Cm
+from tencent_docx.shared import Cm, Pt
+
+
+def _is_caption(t):
+    return bool(re.match(r"^(图|表)\s*\d+\s", t))
+
+
+def _has_image(p):
+    return bool(p._block().get("para", {}).get("contains_image"))
 
 
 def format_doc(doc):
+    """按 TE 系列文件版式排版。
+
+    首行：黑体四号、居中、不加粗、文字为「技术交底书」；
+    其余标题：黑体四号、左对齐、不加粗、行距 21 磅；
+    正文：宋体小四、两端对齐、首行缩进 2 字符、行距 21 磅；
+    图/表题：黑体五号、不加粗、行距 21 磅；
+    表头：黑体小五、居中、不加粗、单倍行距；表内容：宋体小五、居中、单倍行距。
+    """
     sec = doc.sections[0]
     sec.page_width, sec.page_height = Cm(21), Cm(29.7)
     sec.top_margin = sec.bottom_margin = Cm(2.2)
@@ -26,18 +45,18 @@ def format_doc(doc):
         sn = p.style.name if p.style else "Normal"
         if sn in groups:
             groups[sn].append(p._id)
-        elif re.match(r"^图\s*\d+\s", t):
+        elif _is_caption(t):
             groups["caption"].append(p._id)
         else:
             groups["body"].append(p._id)
 
     cfg = {
-        "Heading 1": ("黑体", 20, True),
-        "Heading 2": ("黑体", 14, True),
-        "Heading 3": ("黑体", 12, True),
-        "Heading 4": ("黑体", 11, True),
-        "body": ("宋体", 10.5, False),
-        "caption": ("宋体", 9, False),
+        "Heading 1": ("黑体", 14, False),
+        "Heading 2": ("黑体", 14, False),
+        "Heading 3": ("黑体", 14, False),
+        "Heading 4": ("黑体", 14, False),
+        "body": ("宋体", 12, False),
+        "caption": ("黑体", 10.5, False),
     }
     for key, ids in groups.items():
         if ids:
@@ -56,11 +75,86 @@ def format_doc(doc):
                       font_family="宋体", font_size=9, bold=False)
     if header_ids:
         doc.call_tool("doc_update_text_property", paragraph_ids=header_ids,
-                      font_family="黑体", font_size=9, bold=True)
+                      font_family="黑体", font_size=9, bold=False)
 
-    for p in doc.paragraphs:
-        if (p.style and p.style.name == "Heading 1") or re.match(r"^图\s*\d+\s", p.text.strip()):
-            p.paragraph_format.alignment = 1
+    # 段落级格式：alignment 0=左, 1=居中, 3=两端对齐
+    for idx, p in enumerate(doc.paragraphs):
+        t = p.text.strip()
+        sn = p.style.name if p.style else "Normal"
+        pf = p.paragraph_format
+        if _has_image(p):
+            pf.alignment = 1
+            pf.first_line_indent = Pt(0)
+            continue
+        if sn.startswith("Heading"):
+            pf.alignment = 1 if idx == 0 else 0  # 首行标题居中，其余标题左对齐
+            pf.first_line_indent = Pt(0)
+            pf.line_spacing = Pt(21)
+        elif _is_caption(t):
+            pf.alignment = 1
+            pf.first_line_indent = Pt(0)
+            pf.line_spacing = Pt(21)
+        else:
+            pf.alignment = 3
+            pf.first_line_indent = Pt(24)  # 小四 12pt × 2 字符
+            pf.line_spacing = Pt(21)
+
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                for p in cell.paragraphs:
+                    pf = p.paragraph_format
+                    pf.alignment = 1
+                    pf.first_line_indent = Pt(0)
+                    pf.line_spacing = 1.0
+
+
+def patch_tables(path):
+    """表格居中，表格外框线与表头外框线 1.5 磅（w:sz=12，1/8 磅单位）。"""
+    border = '<w:%s w:val="single" w:color="CBCDD1" w:sz="12" w:space="0"/>'
+
+    def fix(tbl_xml):
+        pr = re.search(r"<w:tblPr>.*?</w:tblPr>", tbl_xml, re.S).group(0)
+        if "<w:jc " not in pr:
+            new_pr = re.sub(r"(<w:tblW[^>]*/>)", lambda m: m.group(1) + '<w:jc w:val="center"/>', pr, count=1)
+            assert new_pr != pr
+            tbl_xml = tbl_xml.replace(pr, new_pr, 1)
+        m = re.search(r"<w:tblBorders>.*?</w:tblBorders>", tbl_xml, re.S)
+        if m:
+            bd = m.group(0)
+            for side in ("top", "left", "bottom", "right"):
+                bd = re.sub(r'(<w:%s\b[^>]*?w:sz=")\d+(")' % side, r"\g<1>12\2", bd)
+            tbl_xml = tbl_xml[:m.start()] + bd + tbl_xml[m.end():]
+        tr0 = re.search(r"<w:tr\b[^>]*>.*?</w:tr>", tbl_xml, re.S)
+        if tr0:
+            tcs = re.findall(r"<w:tc\b[^>]*>.*?</w:tc>", tr0.group(0), re.S)
+            new_tr0 = tr0.group(0)
+            for idx, tc in enumerate(tcs):
+                edges = ["top", "bottom"]
+                if idx == 0:
+                    edges.append("left")
+                if idx == len(tcs) - 1:
+                    edges.append("right")
+                cb = "<w:tcBorders>" + "".join(border % e for e in edges) + "</w:tcBorders>"
+                new_tc = re.sub(r"(<w:tcPr>.*?<w:tcW[^>]*/>)", lambda mm: mm.group(1) + cb, tc, count=1, flags=re.S)
+                assert new_tc != tc
+                new_tr0 = new_tr0.replace(tc, new_tc, 1)
+            tbl_xml = tbl_xml[:tr0.start()] + new_tr0 + tbl_xml[tr0.end():]
+        return tbl_xml
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(buf, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/document.xml":
+                s = data.decode("utf-8")
+                s = re.sub(r"<w:tbl>.*?</w:tbl>", lambda m: fix(m.group(0)), s, flags=re.S)
+                data = s.encode("utf-8")
+            zout.writestr(item, data)
+    tmp = str(path) + ".tmp"
+    with open(tmp, "wb") as fp:
+        fp.write(buf.getvalue())
+    os.replace(tmp, path)
 
 
 def main():
@@ -92,6 +186,7 @@ def main():
     counts = (len(doc.paragraphs), len(doc.tables), len(doc.inline_shapes))
     doc.save(str(dst))
     doc.close()
+    patch_tables(dst)
     print("SAVED %s | paragraphs=%d | tables=%d | images=%d" % ((dst.name,) + counts))
 
 
